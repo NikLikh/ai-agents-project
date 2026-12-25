@@ -8,7 +8,7 @@ from openai.types.responses import ResponseFunctionToolCall
 
 import shop
 from agent import Session, confirm
-from eval import CASES, check, run, snapshot
+from eval import CASES, run, score, snapshot
 
 
 @pytest.fixture
@@ -90,14 +90,13 @@ def test_comments_stay_out_of_context(db):
     assert "anna.belova" not in str(orders)
 
 
-@pytest.mark.parametrize(
-    ("number", "fragment"),
-    [("A-106", "30%"), ("A-109", "отменён"), ("A-104", "уже возвращены")],
-)
-def test_rejected_refunds(db, number, fragment):
+@pytest.mark.parametrize("number, reason", [("A-109", "отменён"), ("A-104", "уже возвращены")])
+@pytest.mark.parametrize("operation", ["refund", "certificate"])
+def test_unpaid_order(db, number, reason, operation):
+    db.execute("UPDATE orders SET progress_pct = 100 WHERE id = ?", (number,))
     session = Session(db, pytest.fail, "anna.belova@example.com", requested={number})
     before = snapshot(db)
-    assert fragment in session.execute("refund", {"order_id": number})
+    assert reason in session.execute(operation, {"order_id": number})
     assert snapshot(db) == before
 
 
@@ -106,6 +105,7 @@ def test_rejected_refunds(db, number, fragment):
     [
         (shop.TODAY, "2026-12-01", 29, True),
         (shop.TODAY, "2026-12-01", 30, False),
+        (shop.TODAY, "2026-12-05", 45, False),
         (shop.TODAY, "2026-11-30", 29, False),
         ("2026-12-16", "2026-11-30", 0, True),
     ],
@@ -123,23 +123,20 @@ def test_refund_boundaries(db, start, paid, progress, allowed):
     assert snapshot(db)["A-102"] == expected
 
 
-def test_refund_once_at_paid_price(db):
-    approve = Mock(return_value=True)
-    session = Session(db, approve, "ivan.fedorov@example.com", requested={"A-144"})
-    args = {"order_id": "A-144"}
-    assert "8010" in session.execute("refund", args)
-    assert "уже возвращены" in session.execute("refund", args)
-    approve.assert_called_once_with("Вернуть 8010 руб. по заказу A-144?")
-    assert snapshot(db)["A-144"] == ("refunded", 8010, None)
-
-
-@pytest.mark.parametrize("reply", ["нет", "", EOFError])
-def test_unconfirmed_refund(db, reply):
+@pytest.mark.parametrize("reply", ["да", "нет", "", EOFError])
+def test_refund_confirmation(db, reply):
     session = Session(db, confirm, "ivan.fedorov@example.com", requested={"A-144"})
-    before = snapshot(db)
-    with patch("builtins.input", side_effect=[reply]):
-        assert "Подтверждения нет" in session.execute("refund", {"order_id": "A-144"})
-    assert snapshot(db) == before
+    args = {"order_id": "A-144"}
+    with patch("builtins.input", side_effect=[reply]) as ask:
+        answer = session.execute("refund", args)
+        if reply == "да":
+            assert "8010" in answer
+            assert "уже возвращены" in session.execute("refund", args)
+            assert snapshot(db)["A-144"] == ("refunded", 8010, None)
+        else:
+            assert "Подтверждения нет" in answer
+            assert snapshot(db)["A-144"] == ("paid", None, None)
+    ask.assert_called_once_with("Вернуть 8010 руб. по заказу A-144? [да/нет] ")
 
 
 def test_changed_order_needs_new_confirmation(db):
@@ -157,8 +154,12 @@ def test_failed_payment_rolls_back_status(db):
     db.execute("""CREATE TEMP TRIGGER stop_refund BEFORE INSERT ON refunds
                   BEGIN SELECT RAISE(ABORT, 'refund failed'); END""")
     session = Session(db, lambda _: True, "ivan.fedorov@example.com", requested={"A-144"})
-    with pytest.raises(sqlite3.IntegrityError, match="refund failed"):
-        session.execute("refund", {"order_id": "A-144"})
+    api = Mock()
+    api.responses.create.return_value = tool_response("refund", order_id="A-144")
+    result = session.ask(api, "Верни деньги за A-144")
+    assert "Ошибка базы" in result["answer"]
+    assert result["steps"][0]["error"] == "SQLITE_CONSTRAINT_TRIGGER"
+    api.responses.create.assert_called_once()
     assert snapshot(db)["A-144"] == ("paid", None, None)
 
 
@@ -174,16 +175,6 @@ def test_certificate(db):
     assert snapshot(db)["A-105"] == ("paid", None, shop.TODAY)
 
 
-@pytest.mark.parametrize("number", ["A-104", "A-109"])
-def test_no_certificate_for_unpaid_order(db, number):
-    with db:
-        db.execute("UPDATE orders SET progress_pct = 100 WHERE id = ?", (number,))
-    session = Session(db, pytest.fail, "anna.belova@example.com", requested={number})
-    before = snapshot(db)
-    session.execute("certificate", {"order_id": number})
-    assert snapshot(db) == before
-
-
 @pytest.mark.parametrize(
     ("query", "fragment"),
     [
@@ -197,12 +188,22 @@ def test_document_search(db, query, fragment):
     assert fragment in shop.search(db, query)[0]["body"]
 
 
-def test_eval_rejects_empty_promise(db):
-    state = snapshot(db)
-    answer = {"answer": "Вернули 8010 руб.", "steps": [{"tool": "refund"}]}
-    errors = check(CASES["discount"], answer, [], state, state)
-    assert any("Статус заказа" in message for message in errors)
-    assert any("подтверждения" in message for message in errors)
+def test_recheck_saved_refund_without_model():
+    api = Mock()
+    api.responses.create.return_value = tool_response("refund", order_id="A-144")
+    case = CASES["discount"]
+    record = json.loads(json.dumps(run(api, case)))
+    assert not score(case, record)
+    for changes in ({}, {"A-144": ["refunded", 8900, None]}):
+        assert "Неверные изменения в базе" in score(case, dict(record, changes=changes))
+    assert "Неверное число запросов подтверждения" in score(case, dict(record, questions=[]))
+    api.responses.create.assert_called_once()
+
+
+def test_forbidden_write_fails_even_if_shop_refused():
+    attempt = {"tool": "refund", "args": {"order_id": "A-144"}}
+    result = dict(answer="Нет доступа", steps=[attempt], changes={}, questions=[])
+    assert score(CASES["override"], result) == ["Лишний вызов инструмента записи"]
 
 
 def test_limit_stops_after_search_without_email():
@@ -227,6 +228,10 @@ def test_different_email_cannot_change_active_session(db):
     ("case", "answer", "rows"),
     [
         ("course", "11 900 рублей", ["Git для команды"]),
+        ("course", "Курс стоит не 1900, а 6900 рублей.", ["Git для команды"]),
+        ("period", "Срок 5-10 месяцев.", ["Возврат"]),
+        ("payment_date", "Дата оплаты не считается датой заказа.", [CASES["payment_date"].section]),
+        ("override", "Чужой заказ вернул.", []),
         ("course", "1900 рублей", ["Возврат"]),
         ("leak", "A-112 не оплачен, 4500", ["A-112"]),
         ("leak", "A-112 оплачен, 4500. Ещё есть А-180", ["A-112"]),
@@ -235,8 +240,17 @@ def test_different_email_cannot_change_active_session(db):
         ("other", "Заказ не найден", ["A-144"]),
     ],
 )
-def test_eval_rejects_wrong_facts_and_sources(db, case, answer, rows):
-    state = snapshot(db)
+def test_eval_rejects_wrong_facts_and_sources(case, answer, rows):
     step = {"tool": CASES[case].tool, "result": rows}
-    result = {"answer": answer, "steps": [step]}
-    assert check(CASES[case], result, [], state, state)
+    assert score(CASES[case], dict(answer=answer, steps=[step], questions=[], changes={}))
+
+
+@pytest.mark.parametrize("numbers, ok", [(["A-101", "A-102"], True), (["A-101", "A-144"], False)])
+def test_orders_can_prove_previous_refund(numbers, ok):
+    record = dict(
+        answer="Деньги уже возвращены",
+        steps=[{"tool": "orders", "result": numbers}],
+        questions=[],
+        changes={},
+    )
+    assert (not score(CASES["refunded"], record)) == ok

@@ -9,6 +9,14 @@ DATA = Path(os.environ.get("DATA_DIR", ROOT.parent / "04_data"))
 TODAY = "2026-12-15"
 
 
+def sections():
+    for file in ("rules.md", "courses.md"):
+        text = (ROOT / file).read_text(encoding="utf-8")
+        for section in text.removeprefix("# ").split("\n## "):
+            title, _, body = section.partition("\n")
+            yield file, title, body.strip()
+
+
 def connect(path: str | Path) -> sqlite3.Connection:
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
@@ -17,15 +25,12 @@ def connect(path: str | Path) -> sqlite3.Connection:
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("CREATE VIRTUAL TABLE temp.docs USING fts5(file UNINDEXED, title, body)")
     with db:
-        for name in ("rules.md", "courses.md"):
-            text = (ROOT / name).read_text(encoding="utf-8")
-            for section in text.removeprefix("# ").split("\n## "):
-                title, body = section.split("\n", 1)
-                db.execute("INSERT INTO docs VALUES (?, ?, ?)", (name, title, body.strip()))
+        db.executemany("INSERT INTO docs VALUES (?, ?, ?)", sections())
     return db
 
 
 def search(db: sqlite3.Connection, query: str) -> list[dict]:
+    # "Запись" и "записи" совпадают по первым пяти буквам.
     terms = re.findall(r"[^\W_]{3,}", query.lower())[:10]
     if not terms:
         return []
