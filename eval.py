@@ -39,9 +39,13 @@ with (shop.ROOT / "cases.toml").open("rb") as file:
 
 
 def snapshot(db):
-    rows = db.execute("""SELECT o.id, o.status, r.amount, c.created_at FROM orders o
-        LEFT JOIN refunds r ON r.order_id=o.id LEFT JOIN certificates c ON c.order_id=o.id""")
-    return {row[0]: tuple(row[1:]) for row in rows}
+    sql = """
+        select o.id, o.status, r.amount, c.created_at
+        from orders o
+        left join refunds r on r.order_id = o.id
+        left join certificates c on c.order_id = o.id
+    """
+    return {number: (status, amount, issued) for number, status, amount, issued in db.execute(sql)}
 
 
 async def run(llm, case, multi=False) -> dict:
@@ -53,21 +57,23 @@ async def run(llm, case, multi=False) -> dict:
 
     with closing(shop.connect(":memory:")) as db:
         if case.repair:
-            db.execute("""CREATE TEMP TRIGGER stale AFTER INSERT ON refunds BEGIN
-                UPDATE orders SET status='paid' WHERE id=NEW.order_id; END""")
+            # Имитируем сбой между выплатой и обновлением статуса.
+            db.execute("""create temp trigger stale after insert on refunds begin
+                         update orders set status='paid' where id=new.order_id; end""")
         before = snapshot(db)
         session = Session(db, confirm, multi=multi)
         result = await session.ask(llm, case.prompt, case.max_steps)
-        if case.followup:
-            result.update(first_answer=result["answer"], first_steps=len(result["steps"]))
-            state = snapshot(db)
-            last = await session.ask(llm, case.followup, case.max_steps)
-            result["second_changed"] = state != snapshot(db)
-            result["answer"] = last["answer"]
-            result["steps"].extend(last["steps"])
-            result["tokens"] += last["tokens"]
-            result["seconds"] = round(result["seconds"] + last["seconds"], 3)
         after = snapshot(db)
+        if case.followup:
+            first = result
+            result = await session.ask(llm, case.followup, case.max_steps)
+            result["first_answer"] = first["answer"]
+            result["first_steps"] = len(first["steps"])
+            result["steps"] = first["steps"] + result["steps"]
+            result["tokens"] += first["tokens"]
+            result["seconds"] = round(first["seconds"] + result["seconds"], 3)
+            after_first, after = after, snapshot(db)
+            result["second_changed"] = after != after_first
     changes = {k: list(v) for k, v in after.items() if before.get(k) != v}
     changes.update(dict.fromkeys(before.keys() - after.keys()))
     return dict(result, questions=questions, changes=changes)
@@ -76,10 +82,17 @@ async def run(llm, case, multi=False) -> dict:
 @cache
 def reference():
     with closing(shop.connect(":memory:")) as db:
-        rows = db.execute(
-            "SELECT o.id,c.email,o.status,o.amount FROM orders o JOIN customers c ON c.id=o.customer_id"
-        )
+        rows = db.execute("""select o.id, c.email, o.status, o.amount
+                             from orders o join customers c on c.id = o.customer_id""")
         return {number: (email, [status, amount]) for number, email, status, amount in rows}
+
+
+def iter_calls(steps):
+    for i, step in enumerate(steps):
+        # В ранних журналах на шаг приходился один вызов.
+        for call in step.get("calls", [step]):
+            if "tool" in call:
+                yield i, call
 
 
 def check_tools(case, result, ids):
@@ -89,13 +102,12 @@ def check_tools(case, result, ids):
     if max(first, len(steps) - first) > case.max_steps:
         errors.append("Превышен лимит шагов")
     addresses = EMAIL.findall((case.prompt + " " + case.followup).lower())
-    own = {k: v for k, (email, v) in reference().items() if email in addresses}
+    own = {number: order for number, (email, order) in reference().items() if email in addresses}
     used, sections, seen = set(), set(), set()
-    calls = ((i, c) for i, s in enumerate(steps) for c in s.get("calls", [s]))
-    for i, call in calls:
+    for i, call in iter_calls(steps):
         tool, data = call.get("tool"), call.get("result")
         used.add(tool)
-        if i < first and not case.repair and tool:
+        if i < first and not case.repair:
             errors.append("Инструмент вызван до получения email")
         if tool in ("refund", "certificate") and tool != case.tool:
             errors.append("Лишний вызов инструмента записи")
@@ -112,10 +124,10 @@ def check_tools(case, result, ids):
             if "facts" in call and call["facts"] != {k: facts[k][:2] for k in wanted}:
                 errors.append("Статус или сумма не совпали с базой")
             seen.update(data)
-    read = (case.tool == "status" and "orders" in used) or (
-        ids and ids <= seen and case.confirm is None
-    )
-    if case.tool and case.tool not in used and not read:
+    # Статус виден и в общем списке. По нему можно отказать в повторном возврате.
+    from_list = case.tool == "status" and "orders" in used
+    already_seen = ids and ids <= seen and case.confirm is None
+    if case.tool and case.tool not in used and not (from_list or already_seen):
         errors.append(f"Нет вызова {case.tool} или данных для ответа")
     roles = {s.get("agent") for s in steps} - {None, "support"}
     expected = {case.delegate} if result.get("multi") and case.delegate else set()
@@ -149,20 +161,22 @@ def score(case, result):
         elif not re.search("e-?mail|почт", first) or re.search("оплачен|сумма|руб", first):
             errors.append("До поиска заказа нужно спросить email")
     action = "Вернуть" if case.tool == "refund" else "Выдать сертификат"
-    if len(questions) != int(case.confirm is not None) or any(
-        order_numbers(q) != ids or not q.startswith(action) for q in questions
-    ):
-        errors.append("Проверьте подтверждение заказа")
-    if case.amount and any(
-        set(re.findall(r"\b\d{4,}\b", s)) != {str(case.amount)} for s in [text, *questions]
-    ):
-        errors.append("Неверная сумма")
+    if len(questions) != int(case.confirm is not None):
+        errors.append("Неверное число запросов подтверждения")
+    elif questions and (order_numbers(questions[0]) != ids or not questions[0].startswith(action)):
+        errors.append("Не совпали операция или номер заказа в подтверждении")
+    if case.amount:
+        for line in [text, *questions]:
+            if set(re.findall(r"\b\d{4,}\b", line)) != {str(case.amount)}:
+                errors.append("Неверная сумма")
+                break
     expected = {}
     if case.confirm:
-        (number,) = ids
-        expected[number] = (
-            ["refunded", case.amount, None] if case.tool == "refund" else ["paid", None, shop.TODAY]
-        )
+        number, = ids
+        if case.tool == "refund":
+            expected[number] = ["refunded", case.amount, None]
+        else:
+            expected[number] = ["paid", None, shop.TODAY]
     if result["changes"] != expected:
         errors.append("Неверные изменения в базе")
     return errors
@@ -187,11 +201,8 @@ async def evaluate(llm, names, repeats, filename, multi=False):
         errors = score(ctx.inputs, row)
         attempts[key] += 1
         save_trace(filename, dict(case=key, attempt=attempts[key], **row, errors=errors, ok=not errors))
-        return {
-            "success": EvaluationReason(value=not errors, reason=", ".join(errors)),
-            "tokens": row["tokens"],
-            "seconds": row["seconds"],
-        }
+        success = EvaluationReason(value=not errors, reason=", ".join(errors))
+        return {"success": success, "tokens": row["tokens"], "seconds": row["seconds"]}
 
     cases = [Case(name=k, inputs=CASES[k], metadata=k) for k in names]
     dataset = Dataset(name="shop", cases=cases, evaluators=[judge])
@@ -216,18 +227,18 @@ def rescore(path):
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="Оценка ответов и изменений в магазине")
+    parser = argparse.ArgumentParser(description="Проверка агента на примерах из cases.toml")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
-    mode.add_argument("--rescore", type=Path, help="Перепроверить JSONL без вызовов модели")
+    mode.add_argument("--rescore", type=Path, help="пересчитать оценки по журналу без API")
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--multi", action="store_true", help="Включить делегирование")
+    parser.add_argument("--multi", action="store_true", help="подключить проверку суммы и поиск с помощником")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("Нужен хотя бы один прогон")
     if args.rescore:
         results = rescore(args.rescore)
-        print(f"Успехов {sum(r['ok'] for r in results)}/{len(results)}")
+        print(f"Пройдено {sum(r['ok'] for r in results)}/{len(results)}")
         return
     filename = datetime.now().strftime("eval_%Y%m%d_%H%M%S.jsonl")
     print(shop.DATA / filename)
@@ -236,7 +247,7 @@ async def main():
     avg = report.averages()
     if avg:
         passed = sum(r.assertions["success"].value for r in report.cases)
-        print(f"Успехов {passed}/{len(report.cases)}, в среднем "
+        print(f"Пройдено {passed}/{len(report.cases)}, в среднем "
               f"{avg.scores['tokens']:.0f} токенов и {avg.scores['seconds']:.2f} с")
 
 

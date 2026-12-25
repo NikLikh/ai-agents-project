@@ -19,12 +19,12 @@ def sections():
 def connect(path):
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
-    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table'").fetchone():
+    if not db.execute("select 1 from sqlite_schema where type = 'table'").fetchone():
         db.executescript((ROOT / "shop.sql").read_text(encoding="utf-8"))
     db.execute("PRAGMA foreign_keys = ON")
-    db.execute("CREATE VIRTUAL TABLE temp.docs USING fts5(file UNINDEXED, title, body)")
+    db.execute("create virtual table temp.docs using fts5(file unindexed, title, body)")
     with db:
-        db.executemany("INSERT INTO docs VALUES (?, ?, ?)", sections())
+        db.executemany("insert into docs values (?, ?, ?)", sections())
     return db
 
 
@@ -32,26 +32,32 @@ def search(db, query):
     terms = re.findall(r"[^\W_]{3,}", query.lower())[:10]
     if not terms:
         return []
-    # По префиксу "запис" находятся "запись" и "записи".
     pattern = " OR ".join(f'"{word[:5]}"*' for word in terms)
-    rows = db.execute("""SELECT file, title, body FROM docs WHERE docs MATCH ?
-        ORDER BY bm25(docs, 0, 5, 1) LIMIT 2""", (pattern,))
+    sql = """select file, title, body from docs
+             where docs match ? order by bm25(docs, 0, 5, 1) limit 2"""
+    rows = db.execute(sql, (pattern,))
     return [dict(row) for row in rows]
 
 
 def orders(db, email, order_id=""):
-    rows = db.execute("""SELECT o.id, c.title, c.start_date, o.amount, o.status, o.created_at,
-        o.progress_pct, s.created_at AS certificate_date
-        FROM orders o JOIN customers u ON u.id = o.customer_id
-        JOIN courses c ON c.id = o.course_id
-        LEFT JOIN certificates s ON s.order_id = o.id
-        WHERE u.email = ? AND (? = '' OR o.id = ?) ORDER BY o.id""", (email, order_id, order_id))
-    return [dict(row) for row in rows]
+    sql = """
+        select o.id, c.title, c.start_date, o.amount, o.status,
+               o.created_at, o.progress_pct, s.created_at as certificate_date
+        from orders o
+        join customers u on u.id = o.customer_id
+        join courses c on c.id = o.course_id
+        left join certificates s on s.order_id = o.id
+        where u.email = :email and (:id = '' or o.id = :id)
+        order by o.id
+    """
+    return [dict(row) for row in db.execute(sql, {"email": email, "id": order_id})]
 
 
 def refusal(order, action):
+    if order["status"] == "cancelled":
+        return "Заказ отменён."
     if order["status"] != "paid":
-        return "Заказ отменён." if order["status"] == "cancelled" else "Деньги уже возвращены."
+        return "Деньги уже возвращены."
     if action == "certificate":
         if order["certificate_date"]:
             return f"Сертификат уже выдан {order['certificate_date']}."
@@ -75,24 +81,23 @@ def change(db, email, order, action, confirm):
     if not confirm(f"{question} по заказу {number}?"):
         return "Подтверждения нет. Заказ не изменён."
 
-    # Пока покупатель отвечает, другой сеанс может изменить заказ.
+    # Между показом суммы и ответом "да" заказ мог измениться.
     with db:
         db.execute("BEGIN IMMEDIATE")
         if orders(db, email, number) != [order]:
             return "Данные заказа изменились. Проверьте его заново."
         if action == "certificate":
-            db.execute("INSERT INTO certificates(order_id, created_at) VALUES (?, ?)", (number, TODAY))
+            db.execute("insert into certificates(order_id, created_at) values (?, ?)", (number, TODAY))
             return f"Сертификат выдан {TODAY}."
-        mark = "UPDATE orders SET status = 'refunded' WHERE id = ?"
+        mark = "update orders set status = 'refunded' where id = ?"
         db.execute(mark, (number,))
-        db.execute("""INSERT INTO refunds(order_id, amount, created_at, reason)
-            VALUES (?, ?, ?, 'По просьбе покупателя')""", (number, amount, TODAY))
-        check = """SELECT o.status, r.amount FROM orders o
-                   JOIN refunds r ON r.order_id=o.id WHERE o.id=?"""
+        db.execute("""insert into refunds(order_id, amount, created_at, reason)
+            values (?, ?, ?, 'По просьбе покупателя')""", (number, amount, TODAY))
+        check = """select o.status, r.amount from orders o
+                   join refunds r on r.order_id = o.id where o.id = ?"""
         receipt = db.execute(check, (number,)).fetchone()
-        repaired = receipt and receipt[0] == "paid" and receipt[1] == amount
+        repaired = receipt is not None and tuple(receipt) == ("paid", amount)
         if repaired:
-            # Выплата уже записана, восстанавливаем статус.
             db.execute(mark, (number,))
             receipt = db.execute(check, (number,)).fetchone()
         if not receipt or tuple(receipt) != ("refunded", amount):

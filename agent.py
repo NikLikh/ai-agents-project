@@ -4,15 +4,13 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Callable
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass, field
 from time import monotonic
 
 from openai import AsyncOpenAI
 from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn, UsageLimits, capture_run_messages
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
+from pydantic_ai.messages import ModelResponse, ToolReturnPart
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
 
@@ -47,20 +45,20 @@ def order_numbers(text):
 @asynccontextmanager
 async def model():
     if not os.getenv("OPENAI_API_KEY"):
-        raise SystemExit("Задайте OPENAI_API_KEY в окружении.")
+        raise SystemExit("Не задан OPENAI_API_KEY")
     async with AsyncOpenAI(max_retries=0, timeout=45) as api:
         yield OpenAIResponsesModel(MODEL, provider=OpenAIProvider(openai_client=api))
 
 
-@dataclass
 class Session:
-    db: sqlite3.Connection
-    confirm: Callable[[str], bool]
-    email: str = ""
-    requested: set[str] = field(default_factory=set)
-    history: list[ModelMessage] = field(default_factory=list)
-    multi: bool = False
-    delegates: dict = field(default_factory=dict)
+    def __init__(self, db, confirm, email="", multi=False):
+        self.db = db
+        self.confirm = confirm
+        self.email = email
+        self.multi = multi
+        self.history = []
+        self.requested = set()
+        self.delegates = {}
 
     async def ask(self, llm, text, max_steps=MAX_STEPS) -> dict:
         start = monotonic()
@@ -70,41 +68,30 @@ class Session:
         address = match[1] if match else ""
         if address and address != "support@example.com":
             if self.email and self.email != address:
-                return dict(model=MODEL, answer="Для другого email начните /new.",
+                return dict(model=MODEL, answer="Для смены почты введите /new.",
                             steps=[], tokens=0, seconds=0.0)
             self.email = address
         self.requested = order_numbers(text) or self.requested
         agent = support if self.email else guest
+        previous = len(self.history)
+        limits = UsageLimits(request_limit=max_steps)
         with capture_run_messages() as messages:
             try:
-                result = await agent.run(
-                    text,
-                    model=llm,
-                    deps=self,
-                    message_history=self.history,
-                    usage_limits=UsageLimits(request_limit=max_steps),
-                )
-            except (UsageLimitExceeded, sqlite3.Error) as exc:
-                answer = (
-                    f"Достигнут лимит шагов ({max_steps}). Не удалось решить задачу."
-                    if isinstance(exc, UsageLimitExceeded)
-                    else "Ошибка базы магазина. Проверьте статус заказа."
-                )
-                new_messages = messages[len(self.history):]
+                result = await agent.run(text, model=llm, deps=self, message_history=self.history,
+                                         usage_limits=limits)
+            except UsageLimitExceeded:
+                answer = f"Достигнут лимит шагов ({max_steps}). Не удалось решить задачу."
+            except sqlite3.Error:
+                answer = "Ошибка базы магазина. Проверьте статус заказа."
             else:
                 answer = result.output
                 receipt = answer if result.response.tool_calls else None
-                self.history = result.all_messages(output_tool_return_content=receipt)
-                new_messages = result.new_messages(output_tool_return_content=receipt)
-        steps = trace(new_messages, self.delegates)
-        return dict(
-            model=MODEL,
-            multi=self.multi,
-            answer=answer,
-            steps=steps,
-            tokens=sum(s["tokens"] for s in steps),
-            seconds=round(monotonic() - start, 3),
-        )
+                messages = result.all_messages(output_tool_return_content=receipt)
+                self.history = messages
+
+        steps = trace(messages[previous:], self.delegates)
+        return dict(model=MODEL, multi=self.multi, answer=answer, steps=steps,
+                    tokens=sum(s["tokens"] for s in steps), seconds=round(monotonic() - start, 3))
 
 
 async def change(ctx, operation, order_id):
@@ -128,9 +115,8 @@ async def change(ctx, operation, order_id):
 async def delegate(ctx, agent, data):
     task = json.dumps(data, ensure_ascii=False)
     result = await agent.run(task, model=ctx.model, usage=ctx.usage, usage_limits=ctx.usage_limits)
-    ctx.deps.delegates[ctx.tool_call_id] = dict(
-        agent=agent.name, tokens=result.response.usage.total_tokens, result=result.output
-    )
+    tokens = result.response.usage.total_tokens
+    ctx.deps.delegates[ctx.tool_call_id] = dict(agent=agent.name, tokens=tokens, result=result.output)
     return result.output
 
 
@@ -185,7 +171,6 @@ support = Agent(
     instructions=PROMPT,
     model_settings=settings,
     tools=[search, orders, status],
-    # После записи ответ берём из инструмента без ещё одного запроса к модели.
     output_type=[str, ToolOutput(refund, name="refund"), ToolOutput(certificate, name="certificate")],
 )
 
@@ -205,12 +190,13 @@ def trace(messages, delegates):
             part = tool_returns.get(call.tool_call_id)
             data = part.content if part and part.outcome == "success" else None
             item = dict(tool=call.tool_name, args=call.args_as_dict(), result=data)
-            if isinstance(data, list) and call.tool_name != "search":
-                item["facts"] = {r["id"]: [r["status"], r["amount"]] for r in data}
-            if part and part.metadata:
+            if call.tool_name == "search" and part and part.metadata:
                 item["result"] = part.metadata
+            elif isinstance(data, list) and call.tool_name == "search":
+                item["result"] = [row["title"] for row in data]
             elif isinstance(data, list):
-                item["result"] = [r.get("id") or r["title"] for r in data]
+                facts = {r["id"]: [r["status"], r["amount"]] for r in data}
+                item.update(result=list(facts), facts=facts)
             calls.append(item)
             if call.tool_call_id in delegates:
                 steps.append(delegates[call.tool_call_id])
@@ -232,14 +218,14 @@ def confirm(question):
 
 async def chat(llm, db, multi):
     session = Session(db, confirm, multi=multi)
-    print("Поддержка магазина. /new - новый чат, /exit - выход.")
+    print("/new - новый чат, /exit - выход")
     while True:
         text = input("Вы> ").strip()
         if text == "/exit":
             return
         if text == "/new":
             session = Session(db, confirm, multi=multi)
-            print("Начат новый чат.")
+            print("Новый чат")
         elif text:
             result = await session.ask(llm, text)
             print("Магазин>", result["answer"])
@@ -248,7 +234,7 @@ async def chat(llm, db, multi):
 
 async def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--multi", action="store_true", help="Делегировать поиск и сверку возврата")
+    parser.add_argument("--multi", action="store_true", help="отдельные агенты для поиска и сверки суммы")
     args = parser.parse_args()
     shop.DATA.mkdir(exist_ok=True, parents=True)
     async with model() as llm:
