@@ -26,10 +26,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 
 def search(db: sqlite3.Connection, query: str) -> list[dict]:
-    terms = re.findall(r"[^\W_]{3,}", query.lower())
+    terms = re.findall(r"[^\W_]{3,}", query.lower())[:10]
     if not terms:
         return []
-    pattern = " OR ".join(f'"{word[:6]}"*' for word in terms[:10])
+    pattern = " OR ".join(f'"{word[:5]}"*' for word in terms)
     rows = db.execute(
         """SELECT file, title, body FROM docs WHERE docs MATCH ?
            ORDER BY bm25(docs, 0, 5, 1) LIMIT 2""",
@@ -59,11 +59,12 @@ def refusal(order: dict, action: str) -> str:
         if order["certificate_date"]:
             return f"Сертификат уже выдан {order['certificate_date']}."
         return "Пройдено меньше 80% курса." if order["progress_pct"] < 80 else ""
-    if order["start_date"] <= TODAY:
-        if order["created_at"] < "2026-12-01":
-            return "Возврат недоступен. Курс начался, заказ оплачен до 1 декабря."
-        if order["progress_pct"] >= 30:
-            return "Возврат недоступен. Курс начался, пройдено 30% или больше."
+    if order["start_date"] > TODAY:
+        return ""
+    if order["created_at"] < "2026-12-01":
+        return "Возврат недоступен. Курс начался, заказ оплачен до 1 декабря."
+    if order["progress_pct"] >= 30:
+        return "Возврат недоступен. Курс начался, пройдено 30% или больше."
     return ""
 
 
