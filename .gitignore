@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 .*_cache/
+.hypothesis/
 .env*
 .keys/
 *.db*

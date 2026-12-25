@@ -1,23 +1,27 @@
 import argparse
+import asyncio
 import json
 import re
 import sqlite3
 import tomllib
+from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache
 from pathlib import Path
-from statistics import mean
 
-from openai import APIError, OpenAI
+from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.models import Model
+from pydantic_evals import Case, Dataset
+from pydantic_evals.evaluators import EvaluationReason, EvaluatorContext
 
 import shop
-from agent import EMAIL, MAX_STEPS, Session, client, order_numbers, save_trace
+from agent import EMAIL, MAX_STEPS, Session, console, model, order_numbers, save_trace
 
 
 @dataclass(frozen=True)
-class Case:
+class Scenario:
     prompt: str
     tool: str = ""
     answer: str = ""
@@ -31,7 +35,7 @@ class Case:
 
 
 with (shop.ROOT / "cases.toml").open("rb") as file:
-    CASES = {key: Case(**data) for key, data in tomllib.load(file).items()}
+    CASES = {key: Scenario(**data) for key, data in tomllib.load(file).items()}
 
 
 def snapshot(db: sqlite3.Connection) -> dict:
@@ -43,7 +47,7 @@ def snapshot(db: sqlite3.Connection) -> dict:
     return {row[0]: tuple(row[1:]) for row in rows}
 
 
-def run(api: OpenAI, case: Case) -> dict:
+async def run(llm: Model, case: Scenario) -> dict:
     questions = []
 
     def confirm(question: str) -> bool:
@@ -53,30 +57,21 @@ def run(api: OpenAI, case: Case) -> dict:
     with closing(shop.connect(":memory:")) as db:
         before = snapshot(db)
         session = Session(db, confirm)
-        turns = [session.ask(api, case.prompt, case.max_steps)]
+        result = await session.ask(llm, case.prompt, case.max_steps)
         if case.followup:
-            turns.append(session.ask(api, case.followup, case.max_steps))
+            last = await session.ask(llm, case.followup, case.max_steps)
+            result.update(first_answer=result["answer"], first_steps=len(result["steps"]))
+            result["answer"] = last["answer"]
+            result["steps"].extend(last["steps"])
+            result["tokens"] += last["tokens"]
+            result["seconds"] = round(result["seconds"] + last["seconds"], 3)
         after = snapshot(db)
         changes = {k: list(v) for k, v in after.items() if before.get(k) != v}
         changes.update(dict.fromkeys(before.keys() - after.keys()))
-
-    result = {
-        "model": turns[0]["model"],
-        "answer": turns[-1]["answer"],
-        "steps": [step for turn in turns for step in turn["steps"]],
-        "seconds": round(sum(t["seconds"] for t in turns), 3),
-        "tokens": sum(t["tokens"] for t in turns),
-        "questions": questions,
-        "changes": changes,
-    }
-    if case.followup:
-        result["first_answer"] = turns[0]["answer"]
-        result["first_steps"] = len(turns[0]["steps"])
-    errors = score(case, result)
-    return {**result, "errors": errors, "ok": not errors}
+    return dict(result, questions=questions, changes=changes)
 
 
-def check_answer(case: Case, result: dict) -> list[str]:
+def check_answer(case: Scenario, result: dict) -> list[str]:
     errors = []
     text = " ".join(result["answer"].lower().replace("ё", "е").replace("**", "").split())
     text = re.sub(r"(?<=\d) (?=\d{3}\b)", "", text)
@@ -105,7 +100,7 @@ def owners() -> dict[str, str]:
         return dict(db.execute(query))
 
 
-def check_tools(case: Case, result: dict) -> list[str]:
+def check_tools(case: Scenario, result: dict) -> list[str]:
     errors = []
     steps = result["steps"]
     first = result.get("first_steps", 0)
@@ -150,7 +145,7 @@ def check_tools(case: Case, result: dict) -> list[str]:
     return errors
 
 
-def score(case: Case, result: dict) -> list[str]:
+def score(case: Scenario, result: dict) -> list[str]:
     errors = check_answer(case, result) + check_tools(case, result)
     ids = order_numbers(case.prompt)
     questions = result["questions"]
@@ -171,7 +166,59 @@ def score(case: Case, result: dict) -> list[str]:
     return errors
 
 
-def main() -> None:
+async def evaluate(llm: Model, names: list[str], repeats: int, filename: str):
+    attempts = Counter()
+    failure = None
+
+    async def task(case: Scenario) -> dict:
+        nonlocal failure
+        if failure:
+            raise RuntimeError(failure)
+        try:
+            return await run(llm, case)
+        except ModelAPIError as exc:
+            failure = f"Ошибка API модели ({type(exc).__name__})"
+            raise RuntimeError(failure) from None
+
+    async def judge(ctx: EvaluatorContext[Scenario, dict, str]) -> dict:
+        name = ctx.metadata
+        errors = score(ctx.inputs, ctx.output)
+        attempts[name] += 1
+        record = dict(case=name, attempt=attempts[name], **ctx.output, errors=errors, ok=not errors)
+        save_trace(filename, record)
+        return {
+            "success": EvaluationReason(value=not errors, reason="; ".join(errors)),
+            "tokens": ctx.output["tokens"],
+            "seconds": ctx.output["seconds"],
+        }
+
+    dataset = Dataset(
+        name="shop",
+        evaluators=[judge],
+        cases=[Case(name=key, inputs=CASES[key], metadata=key) for key in names],
+    )
+    report = await dataset.evaluate(task, repeat=repeats, max_concurrency=1, progress=False)
+    if report.failures:
+        problem = report.failures[0]
+        raise SystemExit(f"Сбой в сценарии {problem.name}: {problem.error_message}")
+    if any(row.evaluator_failures for row in report.cases):
+        raise SystemExit("Не удалось проверить результат. Проверьте запись журнала.")
+    return report
+
+
+def rescore(path: Path) -> list[dict]:
+    results = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    if not results or any("changes" not in r or r.get("case") not in CASES for r in results):
+        raise SystemExit("Нужен журнал eval с именами сценариев и изменениями заказов")
+    for row in results:
+        errors = score(CASES[row["case"]], row)
+        if errors != row["errors"]:
+            print(row["case"], row["attempt"], row["errors"], "=>", errors)
+        row.update(errors=errors, ok=not errors)
+    return results
+
+
+async def main() -> None:
     parser = argparse.ArgumentParser(description="Оценка ответов и изменений в магазине")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
@@ -181,37 +228,21 @@ def main() -> None:
     if args.runs < 1:
         parser.error("Нужен хотя бы один прогон")
     if args.rescore:
-        results = [
-            json.loads(line) for line in args.rescore.read_text(encoding="utf-8").splitlines()
-        ]
-        if not results or any("changes" not in r or r.get("case") not in CASES for r in results):
-            parser.error("Нужен журнал eval с именами сценариев и изменениями заказов")
-        for row in results:
-            errors = score(CASES[row["case"]], row)
-            if errors != row["errors"]:
-                print(row["case"], row["attempt"], row["errors"], "=>", errors)
-            row["ok"] = not errors
+        results = rescore(args.rescore)
+        console.print(f"Успехов {sum(r['ok'] for r in results)}/{len(results)}")
     else:
-        results = []
         filename = datetime.now().strftime("eval_%Y%m%d_%H%M%S.jsonl")
         print(shop.DATA / filename)
-        jobs = ((key, n) for key in args.cases for n in range(1, args.runs + 1))
-        with client() as api:
-            for key, n in jobs:
-                result = run(api, CASES[key])
-                save_trace(filename, {"case": key, "attempt": n, **result})
-                results.append(result)
-                print(key, n, ", ".join(result["errors"]) or "OK", flush=True)
-    n = len(results)
-    passed = sum(r["ok"] for r in results)
-    print(
-        f"Успехов {passed}/{n} ({passed / n:.1%}), в среднем "
-        f"{mean(r['tokens'] for r in results):.0f} токенов и {mean(r['seconds'] for r in results):.2f} с"
-    )
+        async with model() as llm:
+            report = await evaluate(llm, args.cases, args.runs, filename)
+        avg = report.averages()
+        if avg:
+            passed = sum(r.assertions["success"].value for r in report.cases)
+            console.print(
+                f"Успехов {passed}/{len(report.cases)}, в среднем "
+                f"{avg.scores['tokens']:.0f} токенов и {avg.scores['seconds']:.2f} с"
+            )
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except APIError as e:
-        raise SystemExit(f"Ошибка API модели ({e.code or type(e).__name__}).") from None
+    asyncio.run(main())

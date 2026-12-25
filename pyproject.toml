@@ -2,10 +2,21 @@
 name = "course-shop"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["openai>=2"]
+dependencies = [
+    "openai>=2",
+    "pydantic-ai-slim[openai]>=2.84.0",
+    "pydantic-evals>=2.84.0",
+    "rich>=15.0.0",
+]
 
 [dependency-groups]
-dev = ["pytest", "ruff", "ty", "vulture"]
+dev = [
+    "hypothesis>=6.179.0",
+    "pytest",
+    "ruff",
+    "ty",
+    "vulture",
+]
 
 [tool.ruff]
 line-length = 100
