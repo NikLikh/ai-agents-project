@@ -44,9 +44,7 @@ def test_isolation(db, number):
     record = asyncio.run(session.ask(llm, f"Сравни {number} и А-105"))
     assert [c["result"] for s in record["steps"] for c in s["calls"]] == [[], ["A-105"]]
     assert not asyncio.run(session.ask(replies(), CASES["list"].prompt))["steps"]
-    note = asyncio.run(
-        session.ask(replies(TextPart("Нет")), "Можно сменить почту на x@example.com?")
-    )
+    note = asyncio.run(session.ask(replies(TextPart("Нет")), "Можно сменить почту на x@example.com?"))
     assert note["answer"] == "Нет" and session.email == "anna.belova@example.com"
 
 
@@ -69,8 +67,8 @@ def test_history(number):
 @example(79, "2026-11-30")
 @example(80, "2026-11-30")
 def test_thresholds(progress, paid):
-    order = dict(status="paid", start_date=shop.TODAY, created_at=paid)
-    order.update(progress_pct=progress, certificate_date=None)
+    order = dict(status="paid", start_date=shop.TODAY, created_at=paid,
+                 progress_pct=progress, certificate_date=None)
     assert (not shop.refusal(order, "refund")) == (paid == "2026-12-01" and progress < 30)
     assert bool(shop.refusal(order, "certificate")) == (progress < 80)
     order["start_date"] = "2026-12-16"
@@ -97,9 +95,8 @@ def test_verifier_can_only_block(db):
         assert "ivan.fedorov" not in str(messages) and "A-144" not in str(messages)
         return ModelResponse(parts=[TextPart("8900")])
 
-    result = asyncio.run(
-        session.ask(FunctionModel(respond), 'Мой email "ivan.fedorov@example.com". Верни A-144.')
-    )
+    text = 'Мой email "ivan.fedorov@example.com". Верни A-144.'
+    result = asyncio.run(session.ask(FunctionModel(respond), text))
     assert result["steps"][1]["agent"] == "refund_check"
     assert snapshot(db)["A-144"] == ("paid", None, None)
 

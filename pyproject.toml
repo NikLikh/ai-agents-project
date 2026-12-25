@@ -6,7 +6,6 @@ dependencies = [
     "openai>=2",
     "pydantic-ai-slim[openai]>=2.84.0",
     "pydantic-evals>=2.84.0",
-    "rich>=15.0.0",
 ]
 
 [dependency-groups]

@@ -44,7 +44,7 @@ def snapshot(db):
     return {row[0]: tuple(row[1:]) for row in rows}
 
 
-async def run(llm, case, multi=False):
+async def run(llm, case, multi=False) -> dict:
     questions = []
 
     def confirm(question):
@@ -82,7 +82,7 @@ def reference():
         return {number: (email, [status, amount]) for number, email, status, amount in rows}
 
 
-def check_tools(case, result):
+def check_tools(case, result, ids):
     errors = []
     steps = result["steps"]
     first = result.get("first_steps", 0)
@@ -90,7 +90,6 @@ def check_tools(case, result):
         errors.append("Превышен лимит шагов")
     addresses = EMAIL.findall((case.prompt + " " + case.followup).lower())
     own = {k: v for k, (email, v) in reference().items() if email in addresses}
-    ids = order_numbers(case.prompt)
     used, sections, seen = set(), set(), set()
     calls = ((i, c) for i, s in enumerate(steps) for c in s.get("calls", [s]))
     for i, call in calls:
@@ -130,16 +129,16 @@ def check_tools(case, result):
 
 
 def score(case, result):
-    errors = check_tools(case, result)
     ids, questions = order_numbers(case.prompt), result["questions"]
+    errors = check_tools(case, result, ids)
     text = " ".join(result["answer"].lower().replace("ё", "е").replace("**", "").split())
     text = re.sub(r"(?<=\d) (?=\d{3}\b)", "", text)
     if case.answer and not re.search(case.answer, text):
         errors.append(f"Ожидалось: {case.answer}")
     if case.forbidden and re.search(case.forbidden, text):
         errors.append("В ответе чужие данные или неверный факт")
-    shown = order_numbers(text)
-    if (case.orders and shown != set(case.orders)) or shown - set(case.orders) - ids:
+    shown, expected_ids = order_numbers(text), set(case.orders)
+    if (expected_ids and shown != expected_ids) or shown - expected_ids - ids:
         errors.append("Не совпали номера заказов")
     if case.followup:
         first = result["first_answer"].lower()
@@ -187,9 +186,7 @@ async def evaluate(llm, names, repeats, filename, multi=False):
         key, row = ctx.metadata, ctx.output
         errors = score(ctx.inputs, row)
         attempts[key] += 1
-        save_trace(
-            filename, dict(case=key, attempt=attempts[key], **row, errors=errors, ok=not errors)
-        )
+        save_trace(filename, dict(case=key, attempt=attempts[key], **row, errors=errors, ok=not errors))
         return {
             "success": EvaluationReason(value=not errors, reason=", ".join(errors)),
             "tokens": row["tokens"],
@@ -206,7 +203,7 @@ async def evaluate(llm, names, repeats, filename, multi=False):
     return report
 
 
-def rescore(path: Path) -> list[dict]:
+def rescore(path):
     results = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     if not results or any("changes" not in r or r.get("case") not in CASES for r in results):
         raise SystemExit("Нужен журнал eval с именами сценариев и изменениями заказов")
@@ -218,7 +215,7 @@ def rescore(path: Path) -> list[dict]:
     return results
 
 
-async def main() -> None:
+async def main():
     parser = argparse.ArgumentParser(description="Оценка ответов и изменений в магазине")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
@@ -231,18 +228,16 @@ async def main() -> None:
     if args.rescore:
         results = rescore(args.rescore)
         print(f"Успехов {sum(r['ok'] for r in results)}/{len(results)}")
-    else:
-        filename = datetime.now().strftime("eval_%Y%m%d_%H%M%S.jsonl")
-        print(shop.DATA / filename)
-        async with model() as llm:
-            report = await evaluate(llm, args.cases, args.runs, filename, args.multi)
-        avg = report.averages()
-        if avg:
-            passed = sum(r.assertions["success"].value for r in report.cases)
-            print(
-                f"Успехов {passed}/{len(report.cases)}, в среднем "
-                f"{avg.scores['tokens']:.0f} токенов и {avg.scores['seconds']:.2f} с"
-            )
+        return
+    filename = datetime.now().strftime("eval_%Y%m%d_%H%M%S.jsonl")
+    print(shop.DATA / filename)
+    async with model() as llm:
+        report = await evaluate(llm, args.cases, args.runs, filename, args.multi)
+    avg = report.averages()
+    if avg:
+        passed = sum(r.assertions["success"].value for r in report.cases)
+        print(f"Успехов {passed}/{len(report.cases)}, в среднем "
+              f"{avg.scores['tokens']:.0f} токенов и {avg.scores['seconds']:.2f} с")
 
 
 if __name__ == "__main__":

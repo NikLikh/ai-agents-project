@@ -185,7 +185,6 @@ dependencies = [
     { name = "openai" },
     { name = "pydantic-ai-slim", extra = ["openai"] },
     { name = "pydantic-evals" },
-    { name = "rich" },
 ]
 
 [package.dev-dependencies]
@@ -202,7 +201,6 @@ requires-dist = [
     { name = "openai", specifier = ">=2" },
     { name = "pydantic-ai-slim", extras = ["openai"], specifier = ">=2.84.0" },
     { name = "pydantic-evals", specifier = ">=2.84.0" },
-    { name = "rich", specifier = ">=15.0.0" },
 ]
 
 [package.metadata.requires-dev]

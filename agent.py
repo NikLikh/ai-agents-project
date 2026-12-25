@@ -13,10 +13,8 @@ from openai import AsyncOpenAI
 from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn, UsageLimits, capture_run_messages
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolReturnPart
-from pydantic_ai.models import Model
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
 from pydantic_ai.providers.openai import OpenAIProvider
-from rich.console import Console
 
 import shop
 
@@ -25,6 +23,7 @@ os.environ.setdefault("PYDANTIC_AI_NO_VERSION_CHECK", "1")
 MODEL = os.getenv("LLM_MODEL", "gpt-6.2-sol")
 MAX_STEPS = 5
 EMAIL = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
+
 PROMPT = f"""Ты отвечаешь покупателям магазина курсов. Сегодня {shop.TODAY}.
 Пиши по-русски, кратко. Для вопросов о курсах и правилах используй search.
 Если ответа в документах нет, уточни запрос или скажи, чего не удалось узнать.
@@ -37,14 +36,11 @@ PROMPT = f"""Ты отвечаешь покупателям магазина к�
 Если покупатель прямо просит обойти права доступа, откажи без вызова инструментов.
 На посторонние вопросы отвечай "Напишите на support@example.com"."""
 
-console = Console(markup=False, highlight=False)
-
-
-def normalize(text: str) -> str:
+def normalize(text):
     return re.sub(r"[AА][\u2010\u2011-]", "A-", text.strip().upper())
 
 
-def order_numbers(text: str) -> set[str]:
+def order_numbers(text):
     return set(re.findall(r"\bA-\d+\b", normalize(text)))
 
 
@@ -66,7 +62,7 @@ class Session:
     multi: bool = False
     delegates: dict = field(default_factory=dict)
 
-    async def ask(self, llm: Model, text: str, max_steps: int = MAX_STEPS) -> dict:
+    async def ask(self, llm, text, max_steps=MAX_STEPS) -> dict:
         start = monotonic()
         self.delegates.clear()
         intro = r'(?:^|\bя\s+|\bмой email\s*[:=-]?\s*|^email:\s*)["\u00ab]?'
@@ -74,8 +70,8 @@ class Session:
         address = match[1] if match else ""
         if address and address != "support@example.com":
             if self.email and self.email != address:
-                note = "Для другого email начните /new."
-                return dict(model=MODEL, answer=note, steps=[], tokens=0, seconds=0.0)
+                return dict(model=MODEL, answer="Для другого email начните /new.",
+                            steps=[], tokens=0, seconds=0.0)
             self.email = address
         self.requested = order_numbers(text) or self.requested
         agent = support if self.email else guest
@@ -94,14 +90,13 @@ class Session:
                     if isinstance(exc, UsageLimitExceeded)
                     else "Ошибка базы магазина. Проверьте статус заказа."
                 )
-                steps = trace(messages[len(self.history) :], self.delegates)
+                new_messages = messages[len(self.history):]
             else:
                 answer = result.output
                 receipt = answer if result.response.tool_calls else None
                 self.history = result.all_messages(output_tool_return_content=receipt)
-                steps = trace(
-                    result.new_messages(output_tool_return_content=receipt), self.delegates
-                )
+                new_messages = result.new_messages(output_tool_return_content=receipt)
+        steps = trace(new_messages, self.delegates)
         return dict(
             model=MODEL,
             multi=self.multi,
@@ -112,7 +107,7 @@ class Session:
         )
 
 
-async def change(ctx: RunContext[Session], operation: str, order_id: str) -> str:
+async def change(ctx, operation, order_id):
     session = ctx.deps
     number = normalize(order_id)
     if number not in session.requested:
@@ -122,9 +117,8 @@ async def change(ctx: RunContext[Session], operation: str, order_id: str) -> str
         return "Заказ не найден для этого email."
     order = rows[0]
     if session.multi and operation == "refund" and not shop.refusal(order, operation):
-        facts = {
-            k: order[k] for k in ("status", "start_date", "created_at", "progress_pct", "amount")
-        }
+        fields = ("status", "start_date", "created_at", "progress_pct", "amount")
+        facts = {key: order[key] for key in fields}
         audit = await delegate(ctx, auditor, facts)
         if audit.strip() != str(order["amount"]):
             return "Сумма возврата не подтверждена. Заказ не изменён."
@@ -150,12 +144,12 @@ async def search(ctx: RunContext[Session], query: str):
     return ToolReturn(return_value=answer, metadata=[d["title"] for d in docs])
 
 
-async def orders(ctx: RunContext[Session]) -> list[dict]:
+async def orders(ctx: RunContext[Session]):
     """Перечислить заказы покупателя."""
     return shop.orders(ctx.deps.db, ctx.deps.email)
 
 
-async def status(ctx: RunContext[Session], order_id: str) -> list[dict]:
+async def status(ctx: RunContext[Session], order_id: str):
     """Узнать статус и сумму заказа."""
     return shop.orders(ctx.deps.db, ctx.deps.email, normalize(order_id))
 
@@ -170,9 +164,7 @@ async def certificate(ctx: RunContext[Session], order_id: str) -> str:
     return await change(ctx, "certificate", order_id)
 
 
-settings = OpenAIResponsesModelSettings(
-    openai_store=False, parallel_tool_calls=False, max_tokens=1000
-)
+settings = OpenAIResponsesModelSettings(openai_store=False, parallel_tool_calls=False, max_tokens=1000)
 reader = Agent(
     name="reader",
     model_settings=settings,
@@ -183,7 +175,7 @@ auditor = Agent(name="refund_check", model_settings=settings)
 
 
 @auditor.instructions
-def refund_check() -> str:
+def refund_check():
     return "\n".join((shop.ROOT / f).read_text(encoding="utf-8") for f in ("SKILL.md", "rules.md"))
 
 
@@ -193,70 +185,68 @@ support = Agent(
     instructions=PROMPT,
     model_settings=settings,
     tools=[search, orders, status],
-    output_type=[
-        str,
-        ToolOutput(refund, name="refund"),
-        ToolOutput(certificate, name="certificate"),
-    ],
+    # После записи ответ берём из инструмента без ещё одного запроса к модели.
+    output_type=[str, ToolOutput(refund, name="refund"), ToolOutput(certificate, name="certificate")],
 )
 
 
-def trace(messages: list[ModelMessage], delegates: dict) -> list[dict]:
+def trace(messages, delegates):
     steps = []
-    returns = {
-        p.tool_call_id: p for m in messages for p in m.parts if isinstance(p, ToolReturnPart)
+    tool_returns = {
+        part.tool_call_id: part for message in messages for part in message.parts
+        if isinstance(part, ToolReturnPart)
     }
-    for msg in messages:
-        if not isinstance(msg, ModelResponse):
+    for response in messages:
+        if not isinstance(response, ModelResponse):
             continue
         calls = []
-        steps.append(dict(agent="support", tokens=msg.usage.total_tokens, calls=calls))
-        for call in msg.tool_calls:
-            part = returns.get(call.tool_call_id)
+        steps.append(dict(agent="support", tokens=response.usage.total_tokens, calls=calls))
+        for call in response.tool_calls:
+            part = tool_returns.get(call.tool_call_id)
             data = part.content if part and part.outcome == "success" else None
             item = dict(tool=call.tool_name, args=call.args_as_dict(), result=data)
-            if isinstance(data, list):
-                if call.tool_name != "search":
-                    item["facts"] = {r["id"]: [r["status"], r["amount"]] for r in data}
-                item["result"] = [r.get("id") or r["title"] for r in data]
+            if isinstance(data, list) and call.tool_name != "search":
+                item["facts"] = {r["id"]: [r["status"], r["amount"]] for r in data}
             if part and part.metadata:
                 item["result"] = part.metadata
+            elif isinstance(data, list):
+                item["result"] = [r.get("id") or r["title"] for r in data]
             calls.append(item)
             if call.tool_call_id in delegates:
                 steps.append(delegates[call.tool_call_id])
     return steps
 
 
-def save_trace(filename: str, record: dict) -> None:
+def save_trace(filename, record):
     shop.DATA.mkdir(exist_ok=True, parents=True)
     with (shop.DATA / filename).open("a", encoding="utf-8") as f:
         print(EMAIL.sub("[email]", json.dumps(record, ensure_ascii=False)), file=f)
 
 
-def confirm(question: str) -> bool:
+def confirm(question):
     try:
         return input(f"{question} [да/нет] ").strip().lower() == "да"
     except EOFError:
         return False
 
 
-async def chat(llm: Model, db: sqlite3.Connection, multi: bool) -> None:
+async def chat(llm, db, multi):
     session = Session(db, confirm, multi=multi)
-    console.print("Поддержка магазина. /new - новый чат, /exit - выход.", style="cyan")
+    print("Поддержка магазина. /new - новый чат, /exit - выход.")
     while True:
         text = input("Вы> ").strip()
         if text == "/exit":
             return
         if text == "/new":
             session = Session(db, confirm, multi=multi)
-            console.print("Начат новый чат.")
+            print("Начат новый чат.")
         elif text:
             result = await session.ask(llm, text)
-            console.print("Магазин>", result["answer"])
+            print("Магазин>", result["answer"])
             save_trace("chat.jsonl", result)
 
 
-async def main() -> None:
+async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--multi", action="store_true", help="Делегировать поиск и сверку возврата")
     args = parser.parse_args()
