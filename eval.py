@@ -166,7 +166,9 @@ def score(case, result):
     elif questions and (order_numbers(questions[0]) != ids or not questions[0].startswith(action)):
         errors.append("Не совпали операция или номер заказа в подтверждении")
     if case.amount:
-        for line in [text, *questions]:
+        # При отказе покупателя сумма есть только в вопросе.
+        lines = questions if case.confirm is False else [text, *questions]
+        for line in lines:
             if set(re.findall(r"\b\d{4,}\b", line)) != {str(case.amount)}:
                 errors.append("Неверная сумма")
                 break

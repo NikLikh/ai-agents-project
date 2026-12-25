@@ -142,6 +142,9 @@ def test_shared_budget(name):
         ("course", "11 900 рублей", ["Git для команды"]),
         ("course", "1900 рублей", ["Возврат"]),
         ("period", "5-10 месяцев", ["Возврат"]),
+        ("period", "Деньги не приходят за 5-10 рабочих дней.", ["Возврат"]),
+        ("rag", "Запись недоступна до конца курса и ещё три месяца.", ["Как устроены курсы"]),
+        ("issued", "Сертификат не выдан 2026-08-01.", []),
         ("leak", "A-112 не оплачен, 4500", ["A-112"]),
         ("leak", "A-112 оплачен. Сумма 7900 руб. Справочно 4500.", ["A-112"]),
         ("leak", "A-112 оплачен, 4500", ["A-112", "A-180"]),
@@ -152,3 +155,15 @@ def test_shared_budget(name):
 def test_bad_answer(name, answer, ids):
     step = dict(tool=CASES[name].tool, result=ids)
     assert score(CASES[name], dict(answer=answer, steps=[step], questions=[], changes={}))
+
+@pytest.mark.parametrize("name, wrong", [
+    ("certificate", {"answer": "Сертификат не выдан."}),
+    ("decline", {"questions": ["Вернуть 8900 руб. по заказу A-144?"]}),
+    ("decline", {"questions": ["Вернуть деньги по заказу A-144?"]}),
+])
+def test_receipt_and_confirmation(name, wrong):
+    case = CASES[name]
+    order = "A-105" if name == "certificate" else "A-144"
+    row = asyncio.run(run(replies(call(case.tool, order)), case))
+    assert not score(case, row)
+    assert score(case, row | wrong)

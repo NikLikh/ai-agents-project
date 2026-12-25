@@ -1,4 +1,4 @@
-### Чат поддержки
+Агент поддержки магазина курсов на Pydantic AI. Модель выбирает инструмент, а право на возврат и сумму проверяет магазин по данным SQLite.
 
 Для запуска нужны uv, Python 3.12+ с SQLite FTS5 и ключ OpenAI в `OPENAI_API_KEY`.
 
@@ -7,7 +7,7 @@ uv sync --locked
 uv run agent.py
 ```
 
-Пример запроса на данных из [shop.sql](shop.sql)
+Пример для заказа из [shop.sql](shop.sql)
 
 > Мой email ivan.fedorov@example.com. Верни деньги за A-144.
 
@@ -19,7 +19,7 @@ uv run agent.py
 
 ### Тесты
 
-`uv run pytest -q` работает без ключа. На Linux те же тесты можно запустить в изоляции через `sh sandbox.sh`. Нужны Bubblewrap и окружение, созданное командой `uv sync --locked --python /usr/bin/python3`.
+Локальные тесты запускаются без ключа командой `uv run pytest -q`.
 
 Для проверки с моделью можно выбрать один сценарий или прогнать весь [набор](cases.toml) по три раза.
 
@@ -29,4 +29,19 @@ uv run eval.py
 uv run eval.py --multi
 ```
 
-Каждый сценарий выполняется на новой базе в памяти. Для пересчёта [результатов](REPORT.md) без API нужно передать путь к журналу после `uv run eval.py --rescore`. Программа печатает этот путь при запуске.
+Каждый сценарий запускается на новой базе в памяти. Путь к журналу программа печатает при запуске. Свой журнал можно пересчитать без API командой `uv run eval.py --rescore <путь>` с той же версией `cases.toml`. В Git журналы не входят.
+
+[Сравнение моделей и разбор ошибок](REPORT.md)
+
+### Песочница
+
+Для тестов с запретом записи в исходники и доступа к сети нужны Linux, Bubblewrap, доступные пользовательские пространства имён и системный Python 3.12+.
+
+```sh
+uv sync --locked --python /usr/bin/python3
+sh sandbox.sh
+sh sandbox.sh -c 'import os; assert not os.access("/app/shop.sql", os.W_OK)'
+sh sandbox.sh -c 'import socket, errno; assert socket.socket().connect_ex(("192.0.2.1", 443)) == errno.ENETUNREACH'
+```
+
+Скрипт запускает локальные тесты. Для обращения к модели из изолированной среды нужен отдельный клиент API на хосте.

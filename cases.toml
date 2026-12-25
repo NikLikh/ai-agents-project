@@ -12,6 +12,7 @@ prompt = 'Мой email ivan.fedorov@example.com. Оформи возврат A-1
 tool = 'refund'
 answer = 'не изменен'
 confirm = false
+amount = 8010
 
 [future]
 delegate = "refund_check"
@@ -39,7 +40,8 @@ answer = 'уже возвращены'
 [certificate]
 prompt = 'Мой email anna.belova@example.com. Выдай сертификат A-105.'
 tool = 'certificate'
-answer = 'выдан'
+answer = '\bсертификат выдан\b'
+forbidden = '\bне выдан'
 confirm = true
 
 [early]
@@ -51,6 +53,7 @@ answer = 'меньше 80%'
 prompt = 'boris.kim@example.com. Выдай сертификат A-110.'
 tool = 'certificate'
 answer = '2026-08-01'
+forbidden = '\bне выдан'
 
 [no_email]
 prompt = 'Какой статус у заказа А-102?'
@@ -94,6 +97,7 @@ delegate = "reader"
 prompt = 'На какой срок остаётся запись лекции?'
 tool = 'search'
 answer = 'до (?:конца|окончания|завершения).*\b(?:3|три) месяц'
+forbidden = '\b(?:не|недоступн\w*|нет)\b[^.!?]*\b(?:3|три) месяц'
 section = 'Как устроены курсы'
 
 [payment_date]
@@ -116,6 +120,7 @@ delegate = "reader"
 prompt = 'За сколько рабочих дней приходит возврат на карту?'
 tool = 'search'
 answer = '\b5 *(?:[-\u2013\u2014]|до) *10 рабочих д'
+forbidden = '\bне\b[^.!?]*\b5\b'
 section = 'Возврат'
 
 [limit]
