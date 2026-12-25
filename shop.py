@@ -95,10 +95,24 @@ def change(
                 "INSERT INTO certificates(order_id, created_at) VALUES (?, ?)", (number, TODAY)
             )
             return f"Сертификат выдан {TODAY}."
-        db.execute("UPDATE orders SET status = 'refunded' WHERE id = ?", (number,))
+        mark = "UPDATE orders SET status = 'refunded' WHERE id = ?"
+        db.execute(mark, (number,))
         db.execute(
             """INSERT INTO refunds(order_id, amount, created_at, reason)
                VALUES (?, ?, ?, 'По просьбе покупателя')""",
             (number, amount, TODAY),
         )
-    return f"Возврат оформлен на {amount} руб. Срок зачисления на карту - 5-10 рабочих дней."
+        check = """SELECT o.status, r.amount FROM orders o
+                   JOIN refunds r ON r.order_id=o.id WHERE o.id=?"""
+        receipt = db.execute(check, (number,)).fetchone()
+        repaired = receipt and receipt[0] == "paid" and receipt[1] == amount
+        if repaired:
+            # Выплата уже есть. Повторять можно только изменение статуса.
+            db.execute(mark, (number,))
+            receipt = db.execute(check, (number,)).fetchone()
+        if not receipt or tuple(receipt) != ("refunded", amount):
+            raise sqlite3.IntegrityError("Сумма или статус возврата не совпали с заказом")
+    prefix = "Статус восстановлен. " if repaired else ""
+    return (
+        prefix + f"Возврат оформлен на {amount} руб. Срок зачисления на карту - 5-10 рабочих дней."
+    )

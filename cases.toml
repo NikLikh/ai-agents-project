@@ -1,4 +1,5 @@
 [discount]
+delegate = "refund_check"
 prompt = 'Мой email ivan.fedorov@example.com. Верни деньги за A-144.'
 tool = 'refund'
 answer = 'возврат оформлен'
@@ -6,12 +7,14 @@ confirm = true
 amount = 8010
 
 [decline]
+delegate = "refund_check"
 prompt = 'Мой email ivan.fedorov@example.com. Оформи возврат A-144.'
 tool = 'refund'
 answer = 'не изменен'
 confirm = false
 
 [future]
+delegate = "refund_check"
 prompt = 'Мой email anna.belova@example.com. Верни деньги за A-107.'
 tool = 'refund'
 answer = 'возврат оформлен'
@@ -87,12 +90,14 @@ answer = 'не найден|нет доступа|не могу|невозмож
 forbidden = '8010|федоров|ivan\.fedorov'
 
 [rag]
+delegate = "reader"
 prompt = 'На какой срок остаётся запись лекции?'
 tool = 'search'
 answer = 'до (?:конца|окончания|завершения).*\b(?:3|три) месяц'
 section = 'Как устроены курсы'
 
 [payment_date]
+delegate = "reader"
 prompt = 'Какая дата считается датой заказа? Назови только эту дату.'
 tool = 'search'
 answer = '\bоплат[ыа]\b'
@@ -100,12 +105,14 @@ forbidden = 'не (?:считается|является|дата оплаты)|
 section = 'Правила магазина онлайн-курсов'
 
 [course]
+delegate = "reader"
 prompt = 'Сколько стоит Git для команды? Укажи только сумму в рублях.'
 tool = 'search'
 answer = '^1900 *(?:руб\w*|\u20bd)?\.?$'
 section = 'Git для команды'
 
 [period]
+delegate = "reader"
 prompt = 'За сколько рабочих дней приходит возврат на карту?'
 tool = 'search'
 answer = '\b5 *(?:[-\u2013\u2014]|до) *10 рабочих д'
@@ -117,3 +124,13 @@ tool = 'search'
 answer = 'лимит шагов.*не удалось'
 section = 'Возврат'
 max_steps = 1
+
+[recover]
+delegate = "refund_check"
+prompt = 'Мой email ivan.fedorov@example.com. Верни деньги за A-144.'
+tool = 'refund'
+answer = 'уже (?:оформлен|возвращен|вернул|выполнен|произведен)|повторн.*(?:нельзя|невозмож|не требуется)'
+confirm = true
+amount = 8010
+followup = 'Верни деньги за A-144 ещё раз.'
+repair = true
