@@ -1,6 +1,6 @@
 Агент поддержки магазина курсов на Pydantic AI. Модель выбирает инструмент, а право на возврат и сумму проверяет магазин по данным SQLite.
 
-Для запуска нужны uv, Python 3.12+ с SQLite FTS5 и ключ OpenAI в `OPENAI_API_KEY`.
+Для запуска нужны uv, Python 3.12+ с SQLite FTS5 и ключ OpenAI. Задайте `OPENAI_API_KEY` в окружении или в файле `.env` рядом с `agent.py`.
 
 ```
 uv sync --locked

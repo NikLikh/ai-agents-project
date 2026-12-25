@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from time import monotonic
 
+from dotenv import dotenv_values
 from openai import AsyncOpenAI
 from pydantic_ai import Agent, RunContext, ToolOutput, ToolReturn, UsageLimits, capture_run_messages
 from pydantic_ai.exceptions import ModelAPIError, UsageLimitExceeded
@@ -44,9 +45,10 @@ def order_numbers(text):
 
 @asynccontextmanager
 async def model():
-    if not os.getenv("OPENAI_API_KEY"):
+    key = os.getenv("OPENAI_API_KEY") or dotenv_values(shop.ROOT / ".env").get("OPENAI_API_KEY")
+    if not key:
         raise SystemExit("Не задан OPENAI_API_KEY")
-    async with AsyncOpenAI(max_retries=0, timeout=45) as api:
+    async with AsyncOpenAI(api_key=key, max_retries=0, timeout=45) as api:
         yield OpenAIResponsesModel(MODEL, provider=OpenAIProvider(openai_client=api))
 
 
